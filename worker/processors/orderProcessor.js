@@ -1,4 +1,3 @@
-// hi 
 // worker/processors/orderProcessor.js
 // ─────────────────────────────────────────────────────────────
 // BullMQ processor — consumed by the Worker in worker.js.
@@ -71,17 +70,52 @@ async function processOrder(job) {
     throw matchErr;
   }
 
- if (!matchedOrder) {
+  if (!matchedOrder) {
     if (order.orderType === 'market') {
       // Market orders must execute immediately or fail
-      await _failOrder(order, 'No matching sell order found');
+      await _failOrder(order, 'No matching order found');
+
+      // 🚨 FIX: Refund the locked balance / assets
+      try {
+        if (order.type === 'buy') {
+          // Refund cash to balance from lockedBalance
+          // Note: using (order.price || asset.currentPrice) depending on how controller locked it
+          const lockedAmount = order.quantity * (order.price || asset.currentPrice); 
+
+          await Wallet.findOneAndUpdate(
+            { user: order.user },
+            { 
+              $inc: { 
+                lockedBalance: -lockedAmount, 
+                balance: lockedAmount 
+              } 
+            }
+          );
+          console.log(`[Processor] Refunded $${lockedAmount} to cash balance for failed market BUY.`);
+        } else if (order.type === 'sell') {
+          // Refund the locked asset quantity back to the user's holdings
+          await Wallet.findOneAndUpdate(
+            { user: order.user, "holdings.asset": order.asset },
+            { 
+              $inc: { 
+                "holdings.$.quantity": order.quantity 
+              } 
+            }
+          );
+          console.log(`[Processor] Refunded ${order.quantity} units to holdings for failed market SELL.`);
+        }
+      } catch (refundErr) {
+        console.error(`[Processor] CRITICAL: Failed to refund wallet for failed order ${order._id}:`, refundErr);
+      }
+
       return { status: 'no_match', orderId };
     }
+    
     // Limit orders stay pending — waiting for counterparty
     order.status = 'pending';
     await order.save();
     return { status: 'no_match', orderId };
-}
+  }
 
   console.log(
     `[Processor] ✓ Match found — opposing order ${matchedOrder._id} ` +
@@ -176,12 +210,12 @@ async function processOrder(job) {
  * SELL order → look for highest-priced BUY (bid)
  *
  * Rules:
- *  - Must be same asset
- *  - Must be opposite side
- *  - Status must be pending or queued (not already matched/settled)
- *  - Must NOT be from the same user (no self-trading)
- *  - Limit orders: price must cross (buy price >= sell price)
- *  - Market orders: match at current asset price regardless
+ * - Must be same asset
+ * - Must be opposite side
+ * - Status must be pending or queued (not already matched/settled)
+ * - Must NOT be from the same user (no self-trading)
+ * - Limit orders: price must cross (buy price >= sell price)
+ * - Market orders: match at current asset price regardless
  */
 async function _findMatch(order, asset) {
   const baseQuery = {
@@ -299,4 +333,3 @@ async function _createResidualOrder(originalOrder, filledQty) {
 }
 
 module.exports = processOrder;
-// bye
